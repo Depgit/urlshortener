@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yourusername/urlshortener/internal/models"
@@ -22,8 +23,10 @@ const (
 )
 
 type Handler struct {
-	pg  *store.PostgresStore
-	rdb *store.RedisStore
+	pg          *store.PostgresStore
+	rdb         *store.RedisStore
+	cacheHits   atomic.Int64
+	cacheMisses atomic.Int64
 }
 
 func New(pg *store.PostgresStore, rdb *store.RedisStore) *Handler {
@@ -105,9 +108,13 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	// cache-first lookup
+	var cacheHit bool
 	u, err := h.rdb.Get(ctx, code)
 	if err != nil {
 		log.Printf("redis get: %v", err)
+	}
+	if u != nil {
+		cacheHit = true
 	}
 
 	if u == nil {
@@ -124,13 +131,47 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 		_ = h.rdb.Set(ctx, u) // backfill cache
 	}
 
-	// increment clicks async — don't block the redirect
+	// Track cache hit/miss for metrics endpoint
+	if cacheHit {
+		h.cacheHits.Add(1)
+	} else {
+		h.cacheMisses.Add(1)
+	}
+
+	// Extract analytics data from the HTTP request before redirecting
+	ip := extractIP(r)
+	referrer := r.Header.Get("Referer")
+	ua := parseUserAgent(r.Header.Get("User-Agent"))
+
+	// Record click + analytics async — don't block the redirect
 	go func() {
-		bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer bgCancel()
+
+		// Increment the simple counter
 		if err := h.pg.IncrementClicks(bgCtx, code); err != nil {
 			log.Printf("increment clicks: %v", err)
 		}
+
+		// Geo lookup (has its own internal cache)
+		geo := LookupGeo(ip)
+
+		// Record the full click event for analytics pipeline
+		event := &models.ClickEvent{
+			URLID:    u.ID,
+			Code:     code,
+			IP:       ip,
+			Country:  geo.Country,
+			City:     geo.City,
+			Device:   ua.Device,
+			Browser:  ua.Browser,
+			OS:       ua.OS,
+			Referrer: referrer,
+		}
+		if err := h.pg.RecordClick(bgCtx, event); err != nil {
+			log.Printf("record click: %v", err)
+		}
+
 		_ = h.rdb.Delete(bgCtx, code) // invalidate stale cache
 	}()
 
@@ -154,11 +195,19 @@ func (h *Handler) Stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fetch aggregated analytics (top countries, devices, browsers, etc.)
+	analytics, err := h.pg.GetClickStats(ctx, code)
+	if err != nil {
+		log.Printf("get click stats: %v", err)
+		// non-fatal — return basic stats without analytics breakdown
+	}
+
 	jsonOK(w, http.StatusOK, models.StatsResponse{
 		Code:        u.Code,
 		OriginalURL: u.OriginalURL,
 		Clicks:      u.Clicks,
 		CreatedAt:   u.CreatedAt,
+		Analytics:   analytics,
 	})
 }
 

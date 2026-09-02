@@ -35,6 +35,7 @@ func main() {
 	mux.HandleFunc("GET /api/stats/{code}", h.Stats)
 	mux.HandleFunc("GET /{code}", h.Redirect)
 	mux.HandleFunc("GET /health", h.Health)
+	mux.HandleFunc("GET /api/metrics", h.Metrics)
 
 	srv := &http.Server{
 		Addr:         ":" + port,
